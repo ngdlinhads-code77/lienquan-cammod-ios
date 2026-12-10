@@ -454,18 +454,29 @@ static void on_pan_view(id self, SEL _cmd, id pan) {
     MSG_VOID_2(pan, "setTranslation:inView:", CGPoint, zero, id, g_rootView);
 }
 
-static id passthrough_hit_test(id self, SEL _cmd, CGPoint pt, id event) {
-    (void)_cmd;
-    id subviews = MSG_ID(self, "subviews");
+static id hit_test_children(id container, CGPoint pt, id event) {
+    id subviews = MSG_ID(container, "subviews");
     long count = MSG_INT(subviews, "count");
     for (long i = count - 1; i >= 0; i--) {
         id sub = ((id (*)(id, SEL, long))objc_msgSend)(subviews, sel_registerName("objectAtIndex:"), i);
         if (MSG_BOOL(sub, "isHidden") || !MSG_BOOL(sub, "isUserInteractionEnabled")) continue;
-        CGPoint subPt = ((CGPoint (*)(id, SEL, CGPoint, id))objc_msgSend)(sub, sel_registerName("convertPoint:fromView:"), pt, self);
+        CGPoint subPt = ((CGPoint (*)(id, SEL, CGPoint, id))objc_msgSend)(sub, sel_registerName("convertPoint:fromView:"), pt, container);
         id hit = ((id (*)(id, SEL, CGPoint, id))objc_msgSend)(sub, sel_registerName("hitTest:withEvent:"), subPt, event);
         if (hit) return hit;
     }
     return NULL;
+}
+
+static id passthrough_hit_test(id self, SEL _cmd, CGPoint pt, id event) {
+    (void)_cmd;
+    return hit_test_children(self, pt, event);
+}
+
+static id overlay_window_hit_test(id self, SEL _cmd, CGPoint pt, id event) {
+    (void)_cmd;
+    if (!g_rootView) return NULL;
+    CGPoint rootPt = ((CGPoint (*)(id, SEL, CGPoint, id))objc_msgSend)(g_rootView, sel_registerName("convertPoint:fromView:"), pt, self);
+    return hit_test_children(g_rootView, rootPt, event);
 }
 
 static id make_preset_btn(const char* title, CGRect frame, id target, const char* selName) {
@@ -579,11 +590,16 @@ static void setup_overlay_ui(void) {
     class_addMethod(passCls, sel_registerName("hitTest:withEvent:"), (IMP)passthrough_hit_test, "@@:{CGPoint=dd}@");
     objc_registerClassPair(passCls);
 
+    Class uiWinCls = objc_getClass("UIWindow");
+    Class ovWinCls = objc_allocateClassPair(uiWinCls, "LQCamOverlayWindow", 0);
+    class_addMethod(ovWinCls, sel_registerName("hitTest:withEvent:"), (IMP)overlay_window_hit_test, "@@:{CGPoint=dd}@");
+    objc_registerClassPair(ovWinCls);
+
     id scene = find_active_window_scene();
     if (scene) {
-        g_overlayWindow = MSG_ID_1(MSG_ID(objc_getClass("UIWindow"), "alloc"), "initWithWindowScene:", id, scene);
+        g_overlayWindow = MSG_ID_1(MSG_ID(ovWinCls, "alloc"), "initWithWindowScene:", id, scene);
     } else {
-        g_overlayWindow = MSG_ID_1(MSG_ID(objc_getClass("UIWindow"), "alloc"), "initWithFrame:", CGRect, bounds);
+        g_overlayWindow = MSG_ID_1(MSG_ID(ovWinCls, "alloc"), "initWithFrame:", CGRect, bounds);
     }
     MSG_VOID_1(g_overlayWindow, "setFrame:", CGRect, bounds);
     MSG_VOID_1(g_overlayWindow, "setWindowLevel:", CGFloat, 10000.0);
@@ -597,13 +613,13 @@ static void setup_overlay_ui(void) {
     MSG_VOID_1(g_overlayWindow, "setHidden:", bool, false);
 
     // Floating toggle button
-    g_floatBtn = MSG_ID_1(MSG_ID(objc_getClass("UIButton"), "alloc"), "initWithFrame:", CGRect, MakeRect(24.0, 90.0, 48.0, 48.0));
+    g_floatBtn = MSG_ID_1(MSG_ID(objc_getClass("UIButton"), "alloc"), "initWithFrame:", CGRect, MakeRect(18.0, 20.0, 44.0, 44.0));
     MSG_VOID_2(g_floatBtn, "setTitle:forState:", id, NSSTR("CAM"), unsigned long, 0);
     MSG_VOID_2(g_floatBtn, "setTitleColor:forState:", id, UIColorRGBA(0.30, 0.85, 1.0, 1.0), unsigned long, 0);
     MSG_VOID_1(MSG_ID(g_floatBtn, "titleLabel"), "setFont:", id, ((id (*)(id, SEL, CGFloat))objc_msgSend)(objc_getClass("UIFont"), sel_registerName("boldSystemFontOfSize:"), 12.0));
     MSG_VOID_1(g_floatBtn, "setBackgroundColor:", id, UIColorRGBA(0.08, 0.10, 0.14, 0.88));
     id btnLayer = MSG_ID(g_floatBtn, "layer");
-    MSG_VOID_1(btnLayer, "setCornerRadius:", CGFloat, 24.0);
+    MSG_VOID_1(btnLayer, "setCornerRadius:", CGFloat, 22.0);
     MSG_VOID_1(btnLayer, "setBorderWidth:", CGFloat, 1.5);
     MSG_VOID_1(btnLayer, "setBorderColor:", id, MSG_ID(UIColorRGBA(0.30, 0.85, 1.0, 0.75), "CGColor"));
     MSG_VOID_3(g_floatBtn, "addTarget:action:forControlEvents:", id, handler, SEL, sel_registerName("onToggleMenu:"), unsigned long, (1 << 6));
