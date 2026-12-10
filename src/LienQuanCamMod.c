@@ -14,6 +14,10 @@ extern uint32_t _dyld_image_count(void);
 extern const char* _dyld_get_image_name(uint32_t image_index);
 extern const void* _dyld_get_image_header(uint32_t image_index);
 
+// Mach safe memory reading (never crashes on bad pointers)
+extern uint32_t mach_task_self_;
+extern int vm_read_overwrite(uint32_t target_task, uint64_t address, uint64_t size, uint64_t data, uint64_t* outsize);
+
 struct dispatch_queue_s;
 typedef struct dispatch_queue_s* dispatch_queue_t;
 typedef uint64_t dispatch_time_t;
@@ -21,6 +25,37 @@ extern struct dispatch_queue_s _dispatch_main_q;
 #define dispatch_get_main_queue() (&_dispatch_main_q)
 extern dispatch_time_t dispatch_time(dispatch_time_t when, int64_t delta);
 extern void dispatch_after_f(dispatch_time_t when, dispatch_queue_t queue, void* context, void (*work)(void*));
+
+static bool safe_read(uintptr_t addr, void* out, size_t sz) {
+    if (addr < 0x100000000ULL || addr > 0x8000000000ULL) return false;
+    uint64_t out_sz = 0;
+    return vm_read_overwrite(mach_task_self_, (uint64_t)addr, (uint64_t)sz, (uint64_t)(uintptr_t)out, &out_sz) == 0 && out_sz == (uint64_t)sz;
+}
+
+static bool safe_read_ptr(uintptr_t addr, uintptr_t* out) {
+    if ((addr & 0x7ULL) != 0) return false;
+    return safe_read(addr, out, sizeof(uintptr_t));
+}
+
+static bool safe_read_u32(uintptr_t addr, uint32_t* out) {
+    return safe_read(addr, out, sizeof(uint32_t));
+}
+
+static bool safe_read_i32(uintptr_t addr, int32_t* out) {
+    return safe_read(addr, out, sizeof(int32_t));
+}
+
+static bool safe_read_u8(uintptr_t addr, uint8_t* out) {
+    return safe_read(addr, out, sizeof(uint8_t));
+}
+
+static bool safe_read_f32(uintptr_t addr, float* out) {
+    return safe_read(addr, out, sizeof(float));
+}
+
+static bool is_valid_ptr(uintptr_t p) {
+    return p > 0x100000000ULL && p < 0x8000000000ULL && ((p & 0x7ULL) == 0);
+}
 
 static const char* my_strstr(const char* hay, const char* needle) {
     if (!hay || !needle || !*needle) return hay;
@@ -64,7 +99,6 @@ extern bool class_addMethod(Class cls, SEL name, IMP imp, const char* types);
 extern SEL sel_registerName(const char* str);
 extern void objc_msgSend(void);
 
-// Typed objc_msgSend helpers (ARM64 uses standard objc_msgSend for all types)
 #define MSG_ID(obj, s)              ((id (*)(id, SEL))objc_msgSend)((obj), sel_registerName(s))
 #define MSG_ID_1(obj, s, T1, a1)    ((id (*)(id, SEL, T1))objc_msgSend)((obj), sel_registerName(s), (a1))
 #define MSG_ID_2(obj, s, T1, a1, T2, a2) ((id (*)(id, SEL, T1, T2))objc_msgSend)((obj), sel_registerName(s), (a1), (a2))
@@ -99,23 +133,26 @@ static id UIColorRGBA(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
 #define OFFSET_KLASS_STATIC_FIELDS      0xb8ULL
 #define OFFSET_UNITY_OBJ_CACHED_PTR     0x10ULL
 #define OFFSET_MOBA_CAM_ZOOM_RATE       0x98ULL
+#define OFFSET_MOBA_CAM_DIRTY           0xdcULL
 
+#define OFFSET_ACTOR_MGR_INIT_FLAG      0x0d593382ULL
 #define RVA_ACTOR_MGR_GET_INSTANCE      0x06e5613cULL
-#define RVA_ACTOR_LINKER_IS_HOST_CAMP   0x06ff6950ULL
 #define OFFSET_ACTOR_MGR_HERO_ACTORS    0x20ULL
 #define OFFSET_LIST_ITEMS               0x08ULL
 #define OFFSET_LIST_COUNT               0x10ULL
-#define OFFSET_ARRAY_DATA               0x20ULL
+#define OFFSET_ARRAY_OBJID              0x18ULL
+#define OFFSET_ARRAY_ACTOR              0x20ULL
 #define STRIDE_POOL_OBJ_HANDLE          16ULL
 
-#define OFFSET_ACTOR_LOC_X              0x18cULL
-#define OFFSET_ACTOR_LOC_Z              0x194ULL
+#define OFFSET_ACTOR_WRAPPER            0x30ULL
+#define OFFSET_ACTOR_HUD                0x70ULL
 #define OFFSET_ACTOR_VISIBLE            0x1ddULL
-#define OFFSET_ACTOR_CAMP               0x22cULL
+#define OFFSET_ACTOR_TYPE               0x228ULL
 
-#define MAX_MINIMAP_DOTS                10
-#define MINIMAP_SIZE                    136.0
-#define WORLD_HALF_EXTENT               55000.0
+#define OFFSET_HUD_ACTOR                0x18ULL
+#define OFFSET_HUD_MAP_POINTER_SMALL    0x458ULL
+#define OFFSET_HUD_POINTER_VISIBLE      0x5d6ULL
+#define RVA_HUD_SET_POINTER_VISIBLE     0x06666ea8ULL
 
 static uintptr_t g_unityBase = 0;
 
@@ -124,8 +161,9 @@ static bool  g_modEnabled      = false;
 static bool  g_justDisabled    = false;
 static float g_camDistance     = 1.50f;
 static float g_nativeZoomRate  = 1.00f;
-static bool  g_minimapEnabled  = true;
+static bool  g_minimapEnabled  = false;
 static bool  g_inMatch         = false;
+static uint32_t g_frameTick    = 0;
 
 // UI refs
 static id g_overlayWindow = NULL;
@@ -139,15 +177,6 @@ static id g_slider        = NULL;
 static id g_valueLabel    = NULL;
 static id g_displayLink   = NULL;
 static bool g_menuVisible = false;
-
-// Minimap UI refs
-static id g_minimapCard   = NULL;
-static id g_minimapHeader = NULL;
-static id g_minimapDots[MAX_MINIMAP_DOTS];
-
-static bool is_valid_ptr(uintptr_t p) {
-    return p > 0x100000000ULL && p < 0x8000000000ULL && ((p & 0x7ULL) == 0);
-}
 
 static uintptr_t find_unity_framework_base(void) {
     if (g_unityBase != 0) return g_unityBase;
@@ -166,17 +195,17 @@ static uintptr_t get_active_moba_camera(void) {
     uintptr_t base = find_unity_framework_base();
     if (!base) return 0;
 
-    uintptr_t klass = *(uintptr_t*)(base + OFFSET_MOBA_CAMERA_TYPEINFO);
-    if (!is_valid_ptr(klass)) return 0;
+    uintptr_t klass = 0;
+    if (!safe_read_ptr(base + OFFSET_MOBA_CAMERA_TYPEINFO, &klass) || !is_valid_ptr(klass)) return 0;
 
-    uintptr_t static_fields = *(uintptr_t*)(klass + OFFSET_KLASS_STATIC_FIELDS);
-    if (!is_valid_ptr(static_fields)) return 0;
+    uintptr_t static_fields = 0;
+    if (!safe_read_ptr(klass + OFFSET_KLASS_STATIC_FIELDS, &static_fields) || !is_valid_ptr(static_fields)) return 0;
 
-    uintptr_t moba_cam = *(uintptr_t*)(static_fields);
-    if (!is_valid_ptr(moba_cam)) return 0;
+    uintptr_t moba_cam = 0;
+    if (!safe_read_ptr(static_fields, &moba_cam) || !is_valid_ptr(moba_cam)) return 0;
 
-    uintptr_t cached_ptr = *(uintptr_t*)(moba_cam + OFFSET_UNITY_OBJ_CACHED_PTR);
-    if (cached_ptr == 0) return 0;
+    uintptr_t cached_ptr = 0;
+    if (!safe_read_ptr(moba_cam + OFFSET_UNITY_OBJ_CACHED_PTR, &cached_ptr) || cached_ptr == 0) return 0;
 
     return moba_cam;
 }
@@ -222,114 +251,68 @@ static void sync_ui_values(void) {
     }
 }
 
-static void update_minimap_hud(bool in_match) {
-    if (!g_minimapCard) return;
-
-    if (!g_minimapEnabled || !in_match) {
-        MSG_VOID_1(g_minimapCard, "setHidden:", bool, true);
-        return;
-    }
+// Show hero pointers directly on the game's built-in minimap (HudComponent3D)
+static void update_builtin_minimap_heroes(void) {
+    if (!g_minimapEnabled) return;
 
     uintptr_t base = find_unity_framework_base();
-    if (!base) {
-        MSG_VOID_1(g_minimapCard, "setHidden:", bool, true);
-        return;
-    }
+    if (!base) return;
+
+    uint8_t init_flag = 0;
+    if (!safe_read_u8(base + OFFSET_ACTOR_MGR_INIT_FLAG, &init_flag) || (init_flag & 1) == 0) return;
 
     typedef uintptr_t (*GetActorMgrFn)(uintptr_t method);
-    typedef bool (*IsHostCampFn)(uintptr_t actor, uintptr_t method);
-
     uintptr_t actorMgr = ((GetActorMgrFn)(base + RVA_ACTOR_MGR_GET_INSTANCE))(0);
-    if (!is_valid_ptr(actorMgr)) {
-        MSG_VOID_1(g_minimapCard, "setHidden:", bool, true);
-        return;
-    }
+    if (!is_valid_ptr(actorMgr)) return;
 
-    uintptr_t heroList = *(uintptr_t*)(actorMgr + OFFSET_ACTOR_MGR_HERO_ACTORS);
-    if (!is_valid_ptr(heroList)) {
-        MSG_VOID_1(g_minimapCard, "setHidden:", bool, true);
-        return;
-    }
+    uintptr_t heroList = 0;
+    if (!safe_read_ptr(actorMgr + OFFSET_ACTOR_MGR_HERO_ACTORS, &heroList) || !is_valid_ptr(heroList)) return;
 
-    int32_t count = *(int32_t*)(heroList + OFFSET_LIST_COUNT);
-    uintptr_t items = *(uintptr_t*)(heroList + OFFSET_LIST_ITEMS);
-    if (count <= 0 || count > 24 || !is_valid_ptr(items)) {
-        MSG_VOID_1(g_minimapCard, "setHidden:", bool, true);
-        return;
-    }
+    int32_t count = 0;
+    uintptr_t items = 0;
+    if (!safe_read_i32(heroList + OFFSET_LIST_COUNT, &count) || count <= 0 || count > 16) return;
+    if (!safe_read_ptr(heroList + OFFSET_LIST_ITEMS, &items) || !is_valid_ptr(items)) return;
 
-    MSG_VOID_1(g_minimapCard, "setHidden:", bool, false);
+    typedef void (*SetPointerVisibleFn)(uintptr_t hud, bool show, bool force, uintptr_t method);
+    SetPointerVisibleFn setPtrVis = (SetPointerVisibleFn)(base + RVA_HUD_SET_POINTER_VISIBLE);
 
-    // Detect host camp to orient minimap (allies always bottom-left, enemies top-right)
-    int32_t hostCamp = 1;
     for (int32_t i = 0; i < count; i++) {
-        uintptr_t actor = *(uintptr_t*)(items + OFFSET_ARRAY_DATA + (uintptr_t)i * STRIDE_POOL_OBJ_HANDLE);
-        if (!is_valid_ptr(actor)) continue;
-        if (((IsHostCampFn)(base + RVA_ACTOR_LINKER_IS_HOST_CAMP))(actor, 0)) {
-            hostCamp = *(int32_t*)(actor + OFFSET_ACTOR_CAMP);
-            break;
+        uint32_t objID = 0;
+        uintptr_t actor = 0;
+        if (!safe_read_u32(items + OFFSET_ARRAY_OBJID + (uintptr_t)i * STRIDE_POOL_OBJ_HANDLE, &objID) || objID == 0) continue;
+        if (!safe_read_ptr(items + OFFSET_ARRAY_ACTOR + (uintptr_t)i * STRIDE_POOL_OBJ_HANDLE, &actor) || !is_valid_ptr(actor)) continue;
+
+        uintptr_t cached = 0;
+        if (!safe_read_ptr(actor + OFFSET_UNITY_OBJ_CACHED_PTR, &cached) || cached == 0) continue;
+
+        int32_t objType = -1;
+        if (!safe_read_i32(actor + OFFSET_ACTOR_TYPE, &objType) || objType != 0) continue;
+
+        uintptr_t wrapper = 0;
+        if (!safe_read_ptr(actor + OFFSET_ACTOR_WRAPPER, &wrapper) || !is_valid_ptr(wrapper)) continue;
+
+        uintptr_t hud = 0;
+        if (!safe_read_ptr(actor + OFFSET_ACTOR_HUD, &hud) || !is_valid_ptr(hud)) continue;
+
+        uintptr_t hudCached = 0;
+        uintptr_t hudActor = 0;
+        if (!safe_read_ptr(hud + OFFSET_UNITY_OBJ_CACHED_PTR, &hudCached) || hudCached == 0) continue;
+        if (!safe_read_ptr(hud + OFFSET_HUD_ACTOR, &hudActor) || hudActor != actor) continue;
+
+        uint8_t bVis = 0;
+        uint8_t pVis = 0;
+        if (!safe_read_u8(actor + OFFSET_ACTOR_VISIBLE, &bVis)) continue;
+        if (!safe_read_u8(hud + OFFSET_HUD_POINTER_VISIBLE, &pVis)) continue;
+
+        if (bVis == 0) {
+            *(uint8_t*)(actor + OFFSET_ACTOR_VISIBLE) = 1;
         }
-    }
-    bool flipMap = (hostCamp == 2);
-
-    int dotIdx = 0;
-    int allyCnt = 0;
-    int enemyCnt = 0;
-
-    for (int32_t i = 0; i < count && dotIdx < MAX_MINIMAP_DOTS; i++) {
-        uintptr_t actor = *(uintptr_t*)(items + OFFSET_ARRAY_DATA + (uintptr_t)i * STRIDE_POOL_OBJ_HANDLE);
-        if (!is_valid_ptr(actor)) continue;
-
-        bool isAlly = ((IsHostCampFn)(base + RVA_ACTOR_LINKER_IS_HOST_CAMP))(actor, 0);
-        int32_t x_mm = *(int32_t*)(actor + OFFSET_ACTOR_LOC_X);
-        int32_t z_mm = *(int32_t*)(actor + OFFSET_ACTOR_LOC_Z);
-        uint8_t visible = *(uint8_t*)(actor + OFFSET_ACTOR_VISIBLE);
-
-        double u = ((double)x_mm + WORLD_HALF_EXTENT) / (WORLD_HALF_EXTENT * 2.0);
-        double v = 1.0 - ((double)z_mm + WORLD_HALF_EXTENT) / (WORLD_HALF_EXTENT * 2.0);
-        if (flipMap) {
-            u = 1.0 - u;
-            v = 1.0 - v;
-        }
-        if (u < 0.03) u = 0.03; if (u > 0.97) u = 0.97;
-        if (v < 0.03) v = 0.03; if (v > 0.97) v = 0.97;
-
-        CGFloat mapTop = 18.0;
-        CGFloat mapArea = MINIMAP_SIZE - 8.0;
-        CGFloat px = 4.0 + u * mapArea - 5.0;
-        CGFloat py = mapTop + v * mapArea - 5.0;
-
-        id dot = g_minimapDots[dotIdx++];
-        MSG_VOID_1(dot, "setHidden:", bool, false);
-        MSG_VOID_1(dot, "setFrame:", CGRect, MakeRect(px, py, 10.0, 10.0));
-
-        if (isAlly) {
-            allyCnt++;
-            MSG_VOID_1(dot, "setBackgroundColor:", id, UIColorRGBA(0.22, 0.78, 0.98, 1.0));
-        } else {
-            enemyCnt++;
-            if (visible) {
-                MSG_VOID_1(dot, "setBackgroundColor:", id, UIColorRGBA(0.96, 0.24, 0.36, 1.0));
-            } else {
-                MSG_VOID_1(dot, "setBackgroundColor:", id, UIColorRGBA(0.96, 0.42, 0.25, 0.45));
+        if (bVis == 0 || pVis == 0) {
+            uintptr_t mapSmall = 0;
+            if (safe_read_ptr(hud + OFFSET_HUD_MAP_POINTER_SMALL, &mapSmall) && is_valid_ptr(mapSmall)) {
+                setPtrVis(hud, true, true, 0);
             }
         }
-    }
-
-    for (int i = dotIdx; i < MAX_MINIMAP_DOTS; i++) {
-        MSG_VOID_1(g_minimapDots[i], "setHidden:", bool, true);
-    }
-
-    if (g_minimapHeader) {
-        char hdrBuf[32];
-        hdrBuf[0] = '5'; hdrBuf[1] = 'v'; hdrBuf[2] = '5'; hdrBuf[3] = ' ';
-        hdrBuf[4] = 'T'; hdrBuf[5] = 'a'; hdrBuf[6] = ':';
-        hdrBuf[7] = (char)('0' + (allyCnt % 10));
-        hdrBuf[8] = ' '; hdrBuf[9] = '|'; hdrBuf[10] = ' ';
-        hdrBuf[11] = 'D'; hdrBuf[12] = 'i'; hdrBuf[13] = 'c'; hdrBuf[14] = 'h'; hdrBuf[15] = ':';
-        hdrBuf[16] = (char)('0' + (enemyCnt % 10));
-        hdrBuf[17] = '\0';
-        MSG_VOID_1(g_minimapHeader, "setText:", id, NSSTR(hdrBuf));
     }
 }
 
@@ -343,23 +326,30 @@ static void on_display_link(id self, SEL _cmd, id sender) {
     bool now_in_match = (moba_cam != 0);
 
     if (now_in_match) {
-        float* zoom_ptr = (float*)(moba_cam + OFFSET_MOBA_CAM_ZOOM_RATE);
         if (g_modEnabled) {
-            *zoom_ptr = g_camDistance;
+            *(float*)(moba_cam + OFFSET_MOBA_CAM_ZOOM_RATE) = g_camDistance;
+            *(uint8_t*)(moba_cam + OFFSET_MOBA_CAM_DIRTY) = 1;
         } else {
             if (g_justDisabled) {
-                *zoom_ptr = g_nativeZoomRate;
+                *(float*)(moba_cam + OFFSET_MOBA_CAM_ZOOM_RATE) = g_nativeZoomRate;
+                *(uint8_t*)(moba_cam + OFFSET_MOBA_CAM_DIRTY) = 1;
                 g_justDisabled = false;
             } else {
-                float cur = *zoom_ptr;
-                if (cur >= 0.50f && cur <= 2.50f) {
-                    g_nativeZoomRate = cur;
+                float cur = 1.0f;
+                if (safe_read_f32(moba_cam + OFFSET_MOBA_CAM_ZOOM_RATE, &cur)) {
+                    if (cur >= 0.50f && cur <= 2.50f) {
+                        g_nativeZoomRate = cur;
+                    }
                 }
             }
         }
-    }
 
-    update_minimap_hud(now_in_match);
+        // Update built-in minimap hero visibility every 6 frames (~10-20 Hz)
+        g_frameTick++;
+        if ((g_frameTick % 6) == 0) {
+            update_builtin_minimap_heroes();
+        }
+    }
 
     if (now_in_match != g_inMatch && g_statusBadge) {
         g_inMatch = now_in_match;
@@ -510,54 +500,6 @@ static id find_active_window_scene(void) {
     return NULL;
 }
 
-static void setup_minimap_view(Class uiViewCls, id handler, CGRect bounds) {
-    CGFloat mx = bounds.size.width - MINIMAP_SIZE - 18.0;
-    if (mx < 16.0) mx = 16.0;
-    CGFloat my = 18.0;
-
-    g_minimapCard = MSG_ID_1(MSG_ID(uiViewCls, "alloc"), "initWithFrame:", CGRect, MakeRect(mx, my, MINIMAP_SIZE, MINIMAP_SIZE + 16.0));
-    MSG_VOID_1(g_minimapCard, "setBackgroundColor:", id, UIColorRGBA(0.05, 0.07, 0.11, 0.80));
-    id mmLayer = MSG_ID(g_minimapCard, "layer");
-    MSG_VOID_1(mmLayer, "setCornerRadius:", CGFloat, 10.0);
-    MSG_VOID_1(mmLayer, "setBorderWidth:", CGFloat, 1.0);
-    MSG_VOID_1(mmLayer, "setBorderColor:", id, MSG_ID(UIColorRGBA(0.30, 0.78, 0.96, 0.55), "CGColor"));
-    MSG_VOID_1(g_minimapCard, "setHidden:", bool, true);
-
-    id panMM = MSG_ID_2(MSG_ID(objc_getClass("UIPanGestureRecognizer"), "alloc"), "initWithTarget:action:", id, handler, SEL, sel_registerName("onPanView:"));
-    MSG_VOID_1(g_minimapCard, "addGestureRecognizer:", id, panMM);
-
-    // Header label
-    g_minimapHeader = MSG_ID_1(MSG_ID(objc_getClass("UILabel"), "alloc"), "initWithFrame:", CGRect, MakeRect(6.0, 2.0, MINIMAP_SIZE - 12.0, 14.0));
-    MSG_VOID_1(g_minimapHeader, "setText:", id, NSSTR("5v5 Radar"));
-    MSG_VOID_1(g_minimapHeader, "setTextColor:", id, UIColorRGBA(0.85, 0.92, 1.0, 0.95));
-    MSG_VOID_1(g_minimapHeader, "setTextAlignment:", long, 1);
-    MSG_VOID_1(g_minimapHeader, "setFont:", id, ((id (*)(id, SEL, CGFloat))objc_msgSend)(objc_getClass("UIFont"), sel_registerName("boldSystemFontOfSize:"), 10.0));
-    MSG_VOID_1(g_minimapCard, "addSubview:", id, g_minimapHeader);
-
-    // Subtle crosshair guide lines
-    id hLine = MSG_ID_1(MSG_ID(uiViewCls, "alloc"), "initWithFrame:", CGRect, MakeRect(4.0, 18.0 + (MINIMAP_SIZE - 8.0) * 0.5, MINIMAP_SIZE - 8.0, 1.0));
-    MSG_VOID_1(hLine, "setBackgroundColor:", id, UIColorRGBA(1.0, 1.0, 1.0, 0.10));
-    MSG_VOID_1(g_minimapCard, "addSubview:", id, hLine);
-
-    id vLine = MSG_ID_1(MSG_ID(uiViewCls, "alloc"), "initWithFrame:", CGRect, MakeRect(4.0 + (MINIMAP_SIZE - 8.0) * 0.5, 18.0, 1.0, MINIMAP_SIZE - 8.0));
-    MSG_VOID_1(vLine, "setBackgroundColor:", id, UIColorRGBA(1.0, 1.0, 1.0, 0.10));
-    MSG_VOID_1(g_minimapCard, "addSubview:", id, vLine);
-
-    // 10 Hero dots (5v5)
-    for (int i = 0; i < MAX_MINIMAP_DOTS; i++) {
-        id dot = MSG_ID_1(MSG_ID(uiViewCls, "alloc"), "initWithFrame:", CGRect, MakeRect(0.0, 0.0, 10.0, 10.0));
-        id dl = MSG_ID(dot, "layer");
-        MSG_VOID_1(dl, "setCornerRadius:", CGFloat, 5.0);
-        MSG_VOID_1(dl, "setBorderWidth:", CGFloat, 1.5);
-        MSG_VOID_1(dl, "setBorderColor:", id, MSG_ID(UIColorRGBA(1.0, 1.0, 1.0, 0.90), "CGColor"));
-        MSG_VOID_1(dot, "setHidden:", bool, true);
-        MSG_VOID_1(g_minimapCard, "addSubview:", id, dot);
-        g_minimapDots[i] = dot;
-    }
-
-    MSG_VOID_1(g_rootView, "addSubview:", id, g_minimapCard);
-}
-
 static void setup_overlay_ui(void) {
     if (g_overlayWindow) return;
 
@@ -629,7 +571,7 @@ static void setup_overlay_ui(void) {
 
     // Menu Card (268 x 232)
     CGFloat cardW = 268.0, cardH = 232.0;
-    g_menuCard = MSG_ID_1(MSG_ID(uiViewCls, "alloc"), "initWithFrame:", CGRect, MakeRect(84.0, 64.0, cardW, cardH));
+    g_menuCard = MSG_ID_1(MSG_ID(uiViewCls, "alloc"), "initWithFrame:", CGRect, MakeRect(76.0, 20.0, cardW, cardH));
     MSG_VOID_1(g_menuCard, "setBackgroundColor:", id, UIColorRGBA(0.07, 0.09, 0.13, 0.93));
     id cardLayer = MSG_ID(g_menuCard, "layer");
     MSG_VOID_1(cardLayer, "setCornerRadius:", CGFloat, 14.0);
@@ -674,9 +616,9 @@ static void setup_overlay_ui(void) {
     MSG_VOID_3(g_enableSwitch, "addTarget:action:forControlEvents:", id, handler, SEL, sel_registerName("onSwitchChanged:"), unsigned long, (1 << 12));
     MSG_VOID_1(g_menuCard, "addSubview:", id, g_enableSwitch);
 
-    // Minimap 5v5 Switch row
+    // Built-in Minimap Enemy Visibility Switch row
     id mmLbl = MSG_ID_1(MSG_ID(objc_getClass("UILabel"), "alloc"), "initWithFrame:", CGRect, MakeRect(14.0, 84.0, 160.0, 28.0));
-    MSG_VOID_1(mmLbl, "setText:", id, NSSTR("Mini-map 5v5"));
+    MSG_VOID_1(mmLbl, "setText:", id, NSSTR("Hiện địch mini-map"));
     MSG_VOID_1(mmLbl, "setTextColor:", id, UIColorRGBA(0.86, 0.90, 0.96, 1.0));
     MSG_VOID_1(mmLbl, "setFont:", id, ((id (*)(id, SEL, CGFloat))objc_msgSend)(objc_getClass("UIFont"), sel_registerName("systemFontOfSize:"), 14.0));
     MSG_VOID_1(g_menuCard, "addSubview:", id, mmLbl);
@@ -715,8 +657,6 @@ static void setup_overlay_ui(void) {
     MSG_VOID_1(g_menuCard, "addSubview:", id, make_preset_btn("Siêu xa",MakeRect(14.0 + (bw + 6.0) * 3, by, bw, 30.0), handler, "onPresetUltra:"));
 
     MSG_VOID_1(g_rootView, "addSubview:", id, g_menuCard);
-
-    setup_minimap_view(uiViewCls, handler, bounds);
 
     load_prefs();
     sync_ui_values();
